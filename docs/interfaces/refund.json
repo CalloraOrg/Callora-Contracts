@@ -1,0 +1,388 @@
+{
+  "contract": "callora-refund",
+  "version": "0.1.0",
+  "description": "Refund request lifecycle with configurable fees, admin decisions, expiry, disputes, token payouts, and fee withdrawals.",
+  "crate": "callora-refund",
+  "source": "contracts/refund/src/lib.rs",
+  "types": {
+    "RefundConfig": "Refund policy values: fee_bps, min_refund_amount, and request_lifetime_secs.",
+    "RefundStatus": "Refund lifecycle status: Pending, Approved, Rejected, Processed, Disputed, or Expired.",
+    "RefundRequest": "Stored refund request including requester, token, amount, reason, status, timestamps, and optional processed_at."
+  },
+  "functions": [
+    {
+      "name": "init",
+      "description": "Initialize the contract with an admin and refund policy. The admin must authorize.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Initial administrator." },
+        { "name": "fee_bps", "type": "u32", "optional": false, "description": "Fee in basis points, from 0 to 10000." },
+        { "name": "min_refund_amount", "type": "i128", "optional": false, "description": "Minimum accepted refund amount; must be non-negative." },
+        { "name": "request_lifetime_secs", "type": "u64", "optional": false, "description": "Pending request lifetime in seconds; 0 disables expiry." }
+      ],
+      "returns": "void",
+      "errors": ["AlreadyInitialized", "FeeTooHigh", "InvalidAmount"],
+      "events": [{ "topics": ["\"initialized\""], "data": "InitializedEvent" }]
+    },
+    {
+      "name": "request_refund",
+      "description": "Create a pending refund request and return its unique ID. The requester must authorize.",
+      "access": "requester (must sign)",
+      "params": [
+        { "name": "requester", "type": "Address", "optional": false, "description": "Address requesting the refund." },
+        { "name": "token", "type": "Address", "optional": false, "description": "Token contract for the requested refund." },
+        { "name": "amount", "type": "i128", "optional": false, "description": "Requested amount; must be positive and at least the configured minimum." },
+        { "name": "reason", "type": "Symbol", "optional": false, "description": "Reason symbol supplied with the request." }
+      ],
+      "returns": "u64 — assigned request ID",
+      "errors": ["NotInitialized", "InvalidAmount", "AmountTooLow", "TooManyOpenRequests", "Overflow"],
+      "events": [{ "topics": ["\"refund_requested\""], "data": "RefundRequestedEvent" }]
+    },
+    {
+      "name": "approve_refund",
+      "description": "Approve a pending or disputed request for its full requested amount.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Request to approve." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "NotFound", "InvalidStatus"],
+      "events": [{ "topics": ["\"refund_processed\""], "data": "RefundProcessedEvent (status = Approved)" }]
+    },
+    {
+      "name": "approve_refund_partial",
+      "description": "Approve a pending or disputed request for a specified amount, which must be positive and no greater than the requested amount.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Request to approve." },
+        { "name": "approved_amount", "type": "i128", "optional": false, "description": "Approved payout basis; 0 < amount <= requested amount." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "NotFound", "InvalidStatus", "ApprovedAmountInvalid"],
+      "events": [{ "topics": ["\"refund_processed\""], "data": "RefundProcessedEvent (status = Approved)" }]
+    },
+    {
+      "name": "reject_refund",
+      "description": "Reject a pending or disputed request. Rejecting a disputed request finalizes the rejection.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Request to reject." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "NotFound", "InvalidStatus"],
+      "events": [{ "topics": ["\"refund_processed\""], "data": "RefundProcessedEvent (status = Rejected)" }]
+    },
+    {
+      "name": "expire_refund",
+      "description": "Expire a pending request once its configured lifetime has elapsed. Permissionless; a lifetime of 0 disables expiry.",
+      "access": "any",
+      "params": [
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Request to expire." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "NotFound", "InvalidStatus", "NotExpired", "Overflow"],
+      "events": [{ "topics": ["\"refund_expired\""], "data": "RefundExpiredEvent" }]
+    },
+    {
+      "name": "dispute_refund",
+      "description": "Dispute a rejected request once within the configured dispute window. The original requester must authorize.",
+      "access": "requester (must sign)",
+      "params": [
+        { "name": "requester", "type": "Address", "optional": false, "description": "Must be the original requester." },
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Rejected request to dispute." },
+        { "name": "reason", "type": "Symbol", "optional": false, "description": "Reason symbol for the dispute." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "NotFound", "Unauthorized", "AlreadyDisputed", "InvalidStatus", "DisputeWindowClosed"],
+      "events": [{ "topics": ["\"refund_processed\""], "data": "RefundProcessedEvent (status = Disputed)" }]
+    },
+    {
+      "name": "process_refund",
+      "description": "Process an approved refund. Calculates the configured fee, records totals, and transfers the net amount to the requester.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Approved request to pay." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "NotFound", "InvalidStatus", "Overflow", "InsufficientBalance"],
+      "events": [{ "topics": ["\"refund_processed\""], "data": "RefundProcessedEvent (status = Processed)" }]
+    },
+    {
+      "name": "withdraw_fees",
+      "description": "Withdraw accumulated fees for a token to a valid recipient.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "token", "type": "Address", "optional": false, "description": "Token whose accumulated fees are withdrawn." },
+        { "name": "to", "type": "Address", "optional": false, "description": "Recipient; cannot be this contract or the token address." },
+        { "name": "amount", "type": "i128", "optional": false, "description": "Positive amount not exceeding accrued fees or token balance." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "InvalidAmount", "InvalidRecipient", "InsufficientBalance", "Overflow"],
+      "events": [{ "topics": ["\"fees_withdrawn\""], "data": "FeesWithdrawnEvent" }]
+    },
+    {
+      "name": "update_config",
+      "description": "Update fee rate, minimum refund amount, and pending-request lifetime.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "fee_bps", "type": "u32", "optional": false, "description": "New fee in basis points, from 0 to 10000." },
+        { "name": "min_refund_amount", "type": "i128", "optional": false, "description": "New minimum amount; must be non-negative." },
+        { "name": "request_lifetime_secs", "type": "u64", "optional": false, "description": "New pending-request lifetime; 0 disables expiry." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "FeeTooHigh", "InvalidAmount"],
+      "events": [{ "topics": ["\"config_updated\""], "data": "RefundConfigUpdatedEvent" }]
+    },
+    {
+      "name": "set_dispute_window",
+      "description": "Set the dispute window duration in seconds.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "admin", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "window_secs", "type": "u64", "optional": false, "description": "New dispute window duration." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized"],
+      "events": []
+    },
+    {
+      "name": "get_dispute_window",
+      "description": "Return the configured dispute window or the seven-day default.",
+      "access": "any",
+      "params": [],
+      "returns": "u64",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_approved_amount",
+      "description": "Return the explicitly approved amount, or the request amount when no partial amount was stored.",
+      "access": "any",
+      "params": [
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Request to inspect." }
+      ],
+      "returns": "i128",
+      "errors": ["NotFound"],
+      "events": []
+    },
+    {
+      "name": "get_admin",
+      "description": "Return the stored administrator address.",
+      "access": "any",
+      "params": [],
+      "returns": "Address",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_config",
+      "description": "Return the current refund configuration.",
+      "access": "any",
+      "params": [],
+      "returns": "RefundConfig",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_refund_request",
+      "description": "Return a refund request by ID.",
+      "access": "any",
+      "params": [
+        { "name": "request_id", "type": "u64", "optional": false, "description": "Request to retrieve." }
+      ],
+      "returns": "RefundRequest",
+      "errors": ["NotFound"],
+      "events": []
+    },
+    {
+      "name": "get_total_refunds_for",
+      "description": "Return total processed refunds for a specific token; defaults to zero.",
+      "access": "any",
+      "params": [
+        { "name": "token", "type": "Address", "optional": false, "description": "Token to query." }
+      ],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_total_refunds",
+      "description": "Deprecated legacy getter for total refunds across all tokens.",
+      "access": "any",
+      "params": [],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_accumulated_fees",
+      "description": "Return accumulated protocol fees for a token; defaults to zero.",
+      "access": "any",
+      "params": [
+        { "name": "token", "type": "Address", "optional": false, "description": "Token to query." }
+      ],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_refund_counter",
+      "description": "Return the current refund counter.",
+      "access": "any",
+      "params": [],
+      "returns": "u64",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_refunds_by_requester",
+      "description": "Return a bounded page of the requester's retained refund IDs in creation order. The page size is capped at 50.",
+      "access": "any",
+      "params": [
+        { "name": "requester", "type": "Address", "optional": false, "description": "Requester whose retained IDs are queried." },
+        { "name": "start", "type": "u32", "optional": false, "description": "Zero-based offset into the retained index." },
+        { "name": "limit", "type": "u32", "optional": false, "description": "Requested page size; clamped to 50." }
+      ],
+      "returns": "Vec<u64>",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_pending_refunds",
+      "description": "Return a bounded page of pending request IDs after an exclusive cursor, plus the next cursor when more entries remain. The page size is capped at 50.",
+      "access": "any",
+      "params": [
+        { "name": "cursor", "type": "u64", "optional": false, "description": "Exclusive lower bound; use 0 for the first page." },
+        { "name": "limit", "type": "u32", "optional": false, "description": "Requested page size; clamped to 50." }
+      ],
+      "returns": "(Vec<u64>, Option<u64>)",
+      "errors": ["NotInitialized"],
+      "events": []
+    }
+  ],
+  "errors": [
+    { "name": "AlreadyInitialized", "code": 1, "description": "Contract has already been initialized." },
+    { "name": "NotInitialized", "code": 2, "description": "Contract has not been initialized." },
+    { "name": "Unauthorized", "code": 3, "description": "Caller is not authorized to perform this action." },
+    { "name": "NotFound", "code": 4, "description": "Requested refund was not found." },
+    { "name": "FeeTooHigh", "code": 5, "description": "Fee basis points exceed 10000." },
+    { "name": "InvalidAmount", "code": 6, "description": "Amount is invalid or not positive." },
+    { "name": "AmountTooLow", "code": 7, "description": "Amount is below the configured minimum refund amount." },
+    { "name": "Overflow", "code": 8, "description": "Arithmetic overflow would occur." },
+    { "name": "InvalidStatus", "code": 9, "description": "Refund request is not in the expected status." },
+    { "name": "InsufficientBalance", "code": 10, "description": "Token balance or accumulated fees are insufficient for the operation." },
+    { "name": "InvalidRecipient", "code": 11, "description": "Recipient is invalid, such as the contract or token address." },
+    { "name": "TooManyOpenRequests", "code": 12, "description": "Requester has reached the maximum number of open refund requests." },
+    { "name": "ApprovedAmountInvalid", "code": 13, "description": "Approved amount must be positive and no greater than the requested amount." },
+    { "name": "DisputeWindowClosed", "code": 14, "description": "Dispute window after rejection has closed." },
+    { "name": "AlreadyDisputed", "code": 15, "description": "Refund request has already been disputed once." },
+    { "name": "NotExpired", "code": 16, "description": "Refund request has not outlived its configured lifetime." }
+  ],
+  "types_detail": {
+    "RefundConfig": {
+      "description": "Refund policy configuration.",
+      "fields": {
+        "fee_bps": { "type": "u32", "description": "Fee rate in basis points, from 0 to 10000." },
+        "min_refund_amount": { "type": "i128", "description": "Minimum accepted refund amount." },
+        "request_lifetime_secs": { "type": "u64", "description": "Pending request lifetime in seconds; 0 disables expiry." }
+      }
+    },
+    "RefundStatus": {
+      "description": "Refund request lifecycle status.",
+      "variants": {
+        "Pending": 0,
+        "Approved": 1,
+        "Rejected": 2,
+        "Processed": 3,
+        "Disputed": 4,
+        "Expired": 5
+      }
+    },
+    "RefundRequest": {
+      "description": "Stored refund request data.",
+      "fields": {
+        "id": { "type": "u64", "description": "Unique request ID." },
+        "requester": { "type": "Address", "description": "Address that requested the refund." },
+        "token": { "type": "Address", "description": "Token contract address." },
+        "amount": { "type": "i128", "description": "Requested amount in token base units." },
+        "reason": { "type": "Symbol", "description": "Requester-supplied reason symbol." },
+        "status": { "type": "RefundStatus", "description": "Current lifecycle status." },
+        "created_at": { "type": "u64", "description": "Ledger timestamp when created." },
+        "processed_at": { "type": "Option<u64>", "description": "Ledger timestamp of rejection, processing, or expiry; absent otherwise." }
+      }
+    },
+    "InitializedEvent": {
+      "description": "Initial admin and refund policy published on initialization.",
+      "fields": {
+        "admin": { "type": "Address", "description": "Initial administrator." },
+        "fee_bps": { "type": "u32", "description": "Fee rate in basis points." },
+        "min_refund_amount": { "type": "i128", "description": "Configured minimum refund amount." },
+        "request_lifetime_secs": { "type": "u64", "description": "Pending request lifetime; 0 disables expiry." }
+      }
+    },
+    "RefundRequestedEvent": {
+      "description": "Newly created pending refund request.",
+      "fields": {
+        "request_id": { "type": "u64", "description": "Assigned request ID." },
+        "requester": { "type": "Address", "description": "Address requesting the refund." },
+        "token": { "type": "Address", "description": "Refund token contract." },
+        "amount": { "type": "i128", "description": "Requested amount." },
+        "reason": { "type": "Symbol", "description": "Request reason symbol." }
+      }
+    },
+    "RefundProcessedEvent": {
+      "description": "Admin decision or processing transition for a refund request.",
+      "fields": {
+        "request_id": { "type": "u64", "description": "Request ID." },
+        "processor": { "type": "Address", "description": "Address that triggered the transition; admin for admin decisions, original requester for disputes." },
+        "amount": { "type": "i128", "description": "Amount associated with the transition; approved amount for approval and processing, requested amount for rejection and dispute." },
+        "token": { "type": "Address", "description": "Refund token contract." },
+        "fee": { "type": "i128", "description": "Retained fee; zero except when processed." },
+        "net": { "type": "i128", "description": "Net amount transferred; zero except when processed." },
+        "status": { "type": "RefundStatus", "description": "Resulting status: Approved, Rejected, Disputed, or Processed." }
+      }
+    },
+    "RefundExpiredEvent": {
+      "description": "Pending refund request expired permissionlessly.",
+      "fields": {
+        "request_id": { "type": "u64", "description": "Expired request ID." },
+        "requester": { "type": "Address", "description": "Original requester." },
+        "token": { "type": "Address", "description": "Refund token contract." },
+        "amount": { "type": "i128", "description": "Requested amount." },
+        "expired_at": { "type": "u64", "description": "Ledger timestamp when expired." }
+      }
+    },
+    "FeesWithdrawnEvent": {
+      "description": "Accumulated protocol fees withdrawn by the admin.",
+      "fields": {
+        "admin": { "type": "Address", "description": "Admin initiating withdrawal." },
+        "token": { "type": "Address", "description": "Token contract." },
+        "to": { "type": "Address", "description": "Recipient address." },
+        "amount": { "type": "i128", "description": "Amount withdrawn." }
+      }
+    },
+    "RefundConfigUpdatedEvent": {
+      "description": "Updated refund policy published after configuration changes.",
+      "fields": {
+        "admin": { "type": "Address", "description": "Admin making the change." },
+        "fee_bps": { "type": "u32", "description": "New fee rate in basis points." },
+        "min_refund_amount": { "type": "i128", "description": "New minimum refund amount." },
+        "request_lifetime_secs": { "type": "u64", "description": "New pending request lifetime; 0 disables expiry." }
+      }
+    }
+  },
+  "events": [
+    { "name": "initialized", "topics": ["\"initialized\""], "data": "InitializedEvent", "source": "contracts/refund/src/lib.rs" },
+    { "name": "refund_requested", "topics": ["\"refund_requested\""], "data": "RefundRequestedEvent", "source": "contracts/refund/src/lib.rs" },
+    { "name": "refund_processed", "topics": ["\"refund_processed\""], "data": "RefundProcessedEvent", "source": "contracts/refund/src/lib.rs" },
+    { "name": "refund_expired", "topics": ["\"refund_expired\""], "data": "RefundExpiredEvent", "source": "contracts/refund/src/lib.rs" },
+    { "name": "fees_withdrawn", "topics": ["\"fees_withdrawn\""], "data": "FeesWithdrawnEvent", "source": "contracts/refund/src/lib.rs" },
+    { "name": "config_updated", "topics": ["\"config_updated\""], "data": "RefundConfigUpdatedEvent", "source": "contracts/refund/src/lib.rs" }
+  ]
+}

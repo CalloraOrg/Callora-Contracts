@@ -1,0 +1,274 @@
+{
+  "contract": "callora-batch-claim",
+  "version": "0.0.1",
+  "description": "Admin-managed, replay-protected reward claims with optional expiry, batched token settlement, and claim identifier tombstones.",
+  "crate": "callora-batch-claim",
+  "source": "contracts/batch_claim/src/lib.rs",
+  "types": {
+    "ClaimRecord": "Claimant, accumulated pending amount, settlement state, unique 32-byte claim ID, and optional expiry timestamp."
+  },
+  "constants": {
+    "MAX_PENDING_AMOUNTS": { "type": "u32", "value": 50, "description": "Maximum claimants accepted in one batch_claim call." }
+  },
+  "functions": [
+    {
+      "name": "init",
+      "description": "Initialize the contract and zero its accounting counters. The admin must authorize.",
+      "access": "admin (must sign)",
+      "params": [{ "name": "admin", "type": "Address", "optional": false, "description": "Initial administrator." }],
+      "returns": "void",
+      "errors": ["AlreadyInitialized"],
+      "events": [{ "topics": ["\"bc_init\""], "data": "admin (Address)" }]
+    },
+    {
+      "name": "set_token",
+      "description": "Configure the payout token; the contract's own address is not allowed.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "caller", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "token", "type": "Address", "optional": false, "description": "Payout token contract address." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "InvalidToken"],
+      "events": [{ "topics": ["\"token_set\""], "data": "token (Address)" }]
+    },
+    {
+      "name": "fund",
+      "description": "Deposit payout tokens and increment cumulative funding. The funding address must authorize; a token must be configured.",
+      "access": "funding address (must sign)",
+      "params": [
+        { "name": "from", "type": "Address", "optional": false, "description": "Address transferring tokens into the contract." },
+        { "name": "amount", "type": "i128", "optional": false, "description": "Positive amount to deposit." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "InvalidAmount", "TokenNotConfigured", "Overflow"],
+      "events": [{ "topics": ["\"funded\""], "data": "(from (Address), amount (i128))" }]
+    },
+    {
+      "name": "add_claim",
+      "description": "Create or increment a pending claim with a fresh non-zero 32-byte ID; topping up an unsettled claim requires its existing ID.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "caller", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "claimant", "type": "Address", "optional": false, "description": "Address entitled to collect." },
+        { "name": "amount", "type": "i128", "optional": false, "description": "Positive amount to add." },
+        { "name": "claim_id", "type": "BytesN<32>", "optional": false, "description": "Fresh non-zero unique claim identifier." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "InvalidAmount", "InvalidClaimId", "ClaimIdAlreadyUsed", "ClaimIdMismatch", "Overflow"],
+      "events": [{ "topics": ["\"claim_added\""], "data": "(claimant (Address), pending_amount (i128))" }]
+    },
+    {
+      "name": "add_claim_with_expiry",
+      "description": "Create or increment a claim with an explicit Unix timestamp expiry; 0 means no expiry.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "caller", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "claimant", "type": "Address", "optional": false, "description": "Address entitled to collect." },
+        { "name": "amount", "type": "i128", "optional": false, "description": "Positive amount to add." },
+        { "name": "claim_id", "type": "BytesN<32>", "optional": false, "description": "Fresh non-zero unique claim identifier." },
+        { "name": "expires_at", "type": "u64", "optional": false, "description": "Unix timestamp when claim expires; 0 means never." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "InvalidAmount", "InvalidClaimId", "ClaimIdAlreadyUsed", "ClaimIdMismatch", "Overflow"],
+      "events": [{ "topics": ["\"claim_added\""], "data": "(claimant (Address), pending_amount (i128))" }]
+    },
+    {
+      "name": "batch_claim",
+      "description": "Settle all listed claims atomically after validating each claimant's authorization, claim ID, expiry, and available token balance.",
+      "access": "each claimant (must sign)",
+      "params": [
+        { "name": "claimants", "type": "Vec<(Address, BytesN<32>)>", "optional": false, "description": "Non-empty list of (claimant, claim_id) pairs, at most 50." }
+      ],
+      "returns": "i128 — total amount collected",
+      "errors": ["NotInitialized", "ClaimNotFound", "AlreadySettled", "ClaimIdMismatch", "ClaimIdAlreadyUsed", "Overflow", "BatchTooLarge", "BatchEmpty", "ClaimExpired", "TokenNotConfigured", "InsufficientFunding"],
+      "events": [
+        { "topics": ["\"claim_consumed\""], "data": "claim_id (BytesN<32>); emitted once per settled claim" },
+        { "topics": ["\"claims_settled\""], "data": "(claimant (Address), total_claimed (i128)); emitted once per claimant" }
+      ]
+    },
+    {
+      "name": "cancel_claim",
+      "description": "Cancel an unsettled claim, consume its identifier permanently, and remove its pending liability.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "caller", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "claimant", "type": "Address", "optional": false, "description": "Claimant whose pending record is cancelled." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "ClaimNotFound", "AlreadySettled", "Overflow"],
+      "events": [{ "topics": ["\"claim_cancelled\""], "data": "claimant (Address)" }]
+    },
+    {
+      "name": "expire_claim",
+      "description": "Remove an unsettled claim once its non-zero expiry timestamp has been reached; its claim ID reservation remains.",
+      "access": "admin (must sign)",
+      "params": [
+        { "name": "caller", "type": "Address", "optional": false, "description": "Must be the current admin." },
+        { "name": "claimant", "type": "Address", "optional": false, "description": "Claimant whose expired record is removed." }
+      ],
+      "returns": "void",
+      "errors": ["NotInitialized", "Unauthorized", "ClaimNotFound", "AlreadySettled", "ClaimNotExpired", "Overflow"],
+      "events": [{ "topics": ["\"claim_expired\""], "data": "claimant (Address)" }]
+    },
+    {
+      "name": "get_claim",
+      "description": "Fetch a claimant's stored claim record.",
+      "access": "any",
+      "params": [{ "name": "claimant", "type": "Address", "optional": false, "description": "Claimant whose record is retrieved." }],
+      "returns": "ClaimRecord",
+      "errors": ["NotInitialized", "ClaimNotFound"],
+      "events": []
+    },
+    {
+      "name": "has_claim",
+      "description": "Return whether a claimant has an unsettled claim.",
+      "access": "any",
+      "params": [{ "name": "claimant", "type": "Address", "optional": false, "description": "Claimant to check." }],
+      "returns": "bool",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "claim_id_consumed",
+      "description": "Return whether a claim ID has been consumed.",
+      "access": "any",
+      "params": [{ "name": "claim_id", "type": "BytesN<32>", "optional": false, "description": "Identifier to check." }],
+      "returns": "bool",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "claim_id_owner",
+      "description": "Return the claimant to whom an identifier is permanently reserved, or None if it has never been issued.",
+      "access": "any",
+      "params": [{ "name": "claim_id", "type": "BytesN<32>", "optional": false, "description": "Identifier to query." }],
+      "returns": "Option<Address>",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "claim_id_reserved",
+      "description": "Return whether an identifier has ever been issued.",
+      "access": "any",
+      "params": [{ "name": "claim_id", "type": "BytesN<32>", "optional": false, "description": "Identifier to query." }],
+      "returns": "bool",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "extend_claim_consumed_ttl",
+      "description": "Extend the lifetime of an existing consumed-ID tombstone; does not change or disclose the consumed value.",
+      "access": "any",
+      "params": [{ "name": "claim_id", "type": "BytesN<32>", "optional": false, "description": "Consumed identifier whose tombstone TTL should be extended." }],
+      "returns": "bool — true if a tombstone exists, otherwise false",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "total_claims",
+      "description": "Return the current claims counter; new claims increment it, while cancellations and expiries decrement it.",
+      "access": "any",
+      "params": [],
+      "returns": "u32",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_admin",
+      "description": "Return the contract admin address.",
+      "access": "any",
+      "params": [],
+      "returns": "Address",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_token",
+      "description": "Return the configured payout token address, or None if unset.",
+      "access": "any",
+      "params": [],
+      "returns": "Option<Address>",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_funded_balance",
+      "description": "Return the current contract balance in the configured payout token, or zero when no token is configured.",
+      "access": "any",
+      "params": [],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_total_funded",
+      "description": "Return cumulative tokens deposited through fund.",
+      "access": "any",
+      "params": [],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_total_paid_out",
+      "description": "Return cumulative tokens paid out through batch_claim.",
+      "access": "any",
+      "params": [],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    },
+    {
+      "name": "get_liability",
+      "description": "Return total outstanding unsettled claim liability.",
+      "access": "any",
+      "params": [],
+      "returns": "i128",
+      "errors": ["NotInitialized"],
+      "events": []
+    }
+  ],
+  "errors": [
+    { "name": "NotInitialized", "code": 1, "description": "Contract has not been initialized." },
+    { "name": "AlreadyInitialized", "code": 2, "description": "Contract has already been initialized." },
+    { "name": "Unauthorized", "code": 3, "description": "Caller is not the admin." },
+    { "name": "ClaimNotFound", "code": 4, "description": "No claim record exists for the claimant." },
+    { "name": "AlreadySettled", "code": 5, "description": "Claim has already been collected." },
+    { "name": "InvalidAmount", "code": 6, "description": "Claim amount must be positive." },
+    { "name": "Overflow", "code": 7, "description": "Arithmetic overflow occurred." },
+    { "name": "ClaimIdAlreadyUsed", "code": 8, "description": "Claim ID is consumed or reserved and cannot be reissued." },
+    { "name": "ClaimIdMismatch", "code": 9, "description": "Provided claim ID does not match the stored record." },
+    { "name": "InvalidClaimId", "code": 10, "description": "Claim ID is malformed; the all-zero ID is rejected." },
+    { "name": "BatchTooLarge", "code": 11, "description": "Batch exceeds MAX_PENDING_AMOUNTS (50) entries." },
+    { "name": "BatchEmpty", "code": 12, "description": "Batch input must not be empty." },
+    { "name": "ClaimExpired", "code": 13, "description": "Claim expiry timestamp has been reached." },
+    { "name": "ClaimNotExpired", "code": 14, "description": "Claim expiry timestamp has not been reached or is unset." },
+    { "name": "TokenNotConfigured", "code": 15, "description": "Payout token has not been configured." },
+    { "name": "InvalidToken", "code": 16, "description": "Token address cannot be the contract's own address." },
+    { "name": "InsufficientFunding", "code": 17, "description": "Contract token balance is below the batch payout total." }
+  ],
+  "types_detail": {
+    "ClaimRecord": {
+      "description": "Pending or settled reward claim record for one claimant.",
+      "fields": {
+        "claimant": { "type": "Address", "description": "Address entitled to collect." },
+        "pending_amount": { "type": "i128", "description": "Accumulated pending amount." },
+        "settled": { "type": "bool", "description": "Whether the claim has been collected." },
+        "claim_id": { "type": "BytesN<32>", "description": "Replay-safe identifier assigned when the claim is created." },
+        "expires_at": { "type": "u64", "description": "Unix timestamp at or after which the claim cannot be settled; 0 means no expiry." }
+      }
+    }
+  },
+  "events": [
+    { "name": "bc_init", "topics": ["\"bc_init\""], "data": "admin (Address)", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "token_set", "topics": ["\"token_set\""], "data": "token (Address)", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "funded", "topics": ["\"funded\""], "data": "(from (Address), amount (i128))", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "claim_added", "topics": ["\"claim_added\""], "data": "(claimant (Address), pending_amount (i128))", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "claim_consumed", "topics": ["\"claim_consumed\""], "data": "claim_id (BytesN<32>); emitted once per settled claim", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "claims_settled", "topics": ["\"claims_settled\""], "data": "(claimant (Address), pending_amount (i128)); emitted once per settled claimant", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "claim_cancelled", "topics": ["\"claim_cancelled\""], "data": "claimant (Address)", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "claim_expired", "topics": ["\"claim_expired\""], "data": "claimant (Address)", "source": "contracts/batch_claim/src/events.rs" },
+    { "name": "callora.v1", "topics": ["\"callora.v1\""], "data": "Version marker Symbol; helper is defined but not emitted by current contract entrypoints.", "source": "contracts/batch_claim/src/events.rs" }
+  ]
+}
